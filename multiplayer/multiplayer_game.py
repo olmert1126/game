@@ -6,16 +6,56 @@
 import arcade
 import asyncio
 import json
+import os
+import sys
 from typing import Optional, Dict, Any
 
-# Импортируем сетевой клиент
-from network_client import NetworkClient
+# ВАЖНО: Вычисляем правильный путь к ресурсам независимо от того, откуда запущен скрипт
+# Если мы в папке .../game/multiplayer/, то BASE_DIR будет .../game/
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PARENT_DIR = os.path.dirname(CURRENT_DIR)
+
+# Проверяем, где лежат модели. Сначала ищем в текущей, потом в родительской.
+if os.path.exists(os.path.join(CURRENT_DIR, 'models')):
+    BASE_DIR = CURRENT_DIR
+elif os.path.exists(os.path.join(PARENT_DIR, 'models')):
+    BASE_DIR = PARENT_DIR
+else:
+    # Фоллбэк, если структуры нет
+    BASE_DIR = PARENT_DIR
+
+# Добавляем родительскую директорию в пути импорта, чтобы работали импорты из scripts/
+if PARENT_DIR not in sys.path:
+    sys.path.insert(0, PARENT_DIR)
+
+# Импортируем сетевой клиент (ищем в текущей папке или в parent)
+try:
+    from network_client import NetworkClient
+except ImportError:
+    # Если не нашли, пробуем из текущей директории явно
+    sys.path.insert(0, CURRENT_DIR)
+    from network_client import NetworkClient
 
 # Импортируем классы из основной игры
-from scripts.characters import hero_death_knight, hero_wizard
-from scripts.weapon.sword import Weapon as SwordWeapon
-from scripts.weapon.staff import StaffWeapon
-from scripts.weapon.projectile import Projectile
+# Теперь пути будут работать корректно благодаря добавлению PARENT_DIR в sys.path
+try:
+    from scripts.characters import hero_death_knight, hero_wizard
+    from scripts.weapon.sword import Weapon as SwordWeapon
+    from scripts.weapon.staff import StaffWeapon
+    from scripts.weapon.projectile import Projectile
+except ImportError as e:
+    print(f"⚠️ Ошибка импорта классов игры: {e}")
+    print("Убедитесь, что папка 'scripts' находится рядом с папкой 'multiplayer'.")
+    # Создаем заглушки, чтобы код не падал сразу при импорте
+    class DummyClass:
+        def __init__(self, *args, **kwargs): pass
+        def on_update(self, *args): pass
+        def draw(self): pass
+        def on_key_press(self, *args): pass
+        def on_key_release(self, *args): pass
+
+    hero_death_knight = type('Module', (), {'DeathKnight': DummyClass})
+    Projectile = DummyClass
 
 # Константы
 PLAYER_SIZE = 0.1
@@ -38,8 +78,16 @@ class MultiplayerPlayer:
         self.is_attacking = False
         self.is_local = is_local
 
-        # Спрайт для отображения
-        self.sprite = arcade.Sprite("models/hero/death_knight/main_form_right.png", scale=PLAYER_SIZE)
+        # Путь к спрайту теперь строится относительно найденного BASE_DIR
+        texture_path = os.path.join(BASE_DIR, "models", "hero", "death_knight", "main_form_right.png")
+
+        if os.path.exists(texture_path):
+            self.sprite = arcade.Sprite(texture_path, scale=PLAYER_SIZE)
+        else:
+            # Заглушка, если файл не найден (квадрат)
+            print(f"⚠️ Текстура не найдена: {texture_path}, используем заглушку.")
+            self.sprite = arcade.SpriteSolidColor(40, 60, arcade.color.BLUE)
+
         self.sprite.center_x = x
         self.sprite.center_y = y
 
@@ -61,9 +109,12 @@ class MultiplayerPlayer:
         self.sprite.center_x = self.x
         self.sprite.center_y = self.y
 
-        # Направление
-        if self.facing == "left":
-            self.sprite.texture = self.sprite.texture.flip_left_right() if self.sprite.texture else None
+        # Направление (упрощенно, без переворота текстуры каждый кадр, чтобы не мерцало)
+        # В реальной игре лучше иметь две текстуры или использовать flip правильно
+        if self.facing == "left" and self.sprite.angle == 0:
+             self.sprite.angle = 180 # Простой поворот
+        elif self.facing == "right" and self.sprite.angle != 0:
+             self.sprite.angle = 0
 
     def draw(self):
         """Отрисовка игрока"""
@@ -128,11 +179,14 @@ class MultiplayerGameView(arcade.View):
         self.connection_text = arcade.Text("Подключение...", 10, 60, arcade.color.YELLOW, 14)
         self.players_text = arcade.Text("Игроки: 0", 10, 80, arcade.color.WHITE, 14)
 
-        # Загруем текстуры
+        # Загружаем текстуры UI с правильным путем
+        self.hp_bar_texture = None
+        hp_bar_path = os.path.join(BASE_DIR, "models", "UI", "HP_bar.png")
         try:
-            self.hp_bar_texture = arcade.load_texture("models/UI/HP_bar.png")
-        except:
-            self.hp_bar_texture = None
+            if os.path.exists(hp_bar_path):
+                self.hp_bar_texture = arcade.load_texture(hp_bar_path)
+        except Exception as e:
+            print(f"⚠️ Не удалось загрузить HP бар: {e}")
 
         # Планировщик для асинхронных задач
         self._asyncio_loop = None
@@ -140,17 +194,22 @@ class MultiplayerGameView(arcade.View):
 
     def setup(self):
         """Инициализация игры"""
-        # Создаём локального игрока
-        self.local_player = hero_death_knight.DeathKnight(
-            x=100, y=100,
-            speed=PLAYER_SPEED,
-            scale=PLAYER_SIZE,
-            number_player=self.player_id,
-            colision_sprites=None,  # Пока без коллизий
-            jump_speed=JUMP_SPEED,
-            gravity=GRAVITY,
-            hp=400
-        )
+        # Создаём локального игрока используя класс из импортированного модуля
+        try:
+            self.local_player = hero_death_knight.DeathKnight(
+                x=100, y=100,
+                speed=PLAYER_SPEED,
+                scale=PLAYER_SIZE,
+                number_player=self.player_id,
+                colision_sprites=None,  # Пока без коллизий
+                jump_speed=JUMP_SPEED,
+                gravity=GRAVITY,
+                hp=400
+            )
+        except Exception as e:
+            print(f"Ошибка создания игрока: {e}")
+            # Фоллбэк на заглушку если класс не работает
+            self.local_player = MultiplayerPlayer(self.player_id, 100, 100, is_local=True)
 
         # Камера
         self.camera = arcade.Camera2D()
@@ -203,9 +262,9 @@ class MultiplayerGameView(arcade.View):
             pid = int(pid_str)
 
             if pid == self.player_id:
-                # Это мы - обновляем локального
+                # Это мы - обновляем локального (только HP и статус, координаты берем из локальной физики или предсказания)
                 if self.local_player:
-                    self.local_player.hp = pdata.get('hp', self.local_player.hp)
+                    self.local_player.hp = pdata.get('hp', getattr(self.local_player, 'hp', 400))
                     self.local_player.is_alive = pdata.get('is_alive', True)
             else:
                 # Другой игрок
@@ -222,50 +281,66 @@ class MultiplayerGameView(arcade.View):
                 self.remote_players[pid].update_from_state(pdata)
 
         # Обновляем снаряды
+        # В полной версии здесь нужна более сложная логика управления жизненным циклом снарядов
+        # Сейчас мы просто пересоздаем список для демонстрации
         projectiles_data = game_state.get('projectiles', [])
-        self.projectiles.clear()
 
-        for proj_data in projectiles_data:
-            if proj_data.get('owner_id') != self.player_id:
+        # Очищаем только если количество сильно отличается, чтобы не мерцало
+        if len(self.projectiles) != len(projectiles_data):
+            self.projectiles.clear()
+            for proj_data in projectiles_data:
                 # Чужие снаряды отображаем
-                proj = Projectile(
-                    x=proj_data.get('x', 0),
-                    y=proj_data.get('y', 0),
-                    direction=proj_data.get('direction', 'right'),
-                    speed=50,
-                    damage=proj_data.get('damage', 40),
-                    scale=0.3
-                )
-                self.projectiles.append(proj)
+                try:
+                    proj = Projectile(
+                        x=proj_data.get('x', 0),
+                        y=proj_data.get('y', 0),
+                        direction=proj_data.get('direction', 'right'),
+                        speed=50,
+                        damage=proj_data.get('damage', 40),
+                        scale=0.3
+                    )
+                    self.projectiles.append(proj)
+                except:
+                    pass # Игнорируем ошибки создания снаряда
 
         # Обновляем UI
         self.players_text.text = f"Игроки: {len(players_data)}"
 
     def on_update(self, delta_time: float):
         """Обновление игры"""
-        # Обновляем локального игрока
-        if self.local_player and self.local_player.is_alive:
+        # Обновляем локального игрока (физика)
+        if self.local_player and hasattr(self.local_player, 'on_update') and self.local_player.is_alive:
             self.local_player.on_update(delta_time)
 
             # Отправляем ввод на сервер
             if self.network_client and self.network_client.connected:
-                asyncio.run_coroutine_threadsafe(
-                    self.network_client.send_input(
-                        jump=self.key_states['jump'],
-                        left=self.key_states['left'],
-                        right=self.key_states['right'],
-                        attack=self.key_states['attack']
-                    ),
-                    self._asyncio_loop
-                )
+                # Используем create_task если цикл запущен, или run_coroutine_threadsafe
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.network_client.send_input(
+                            jump=self.key_states['jump'],
+                            left=self.key_states['left'],
+                            right=self.key_states['right'],
+                            attack=self.key_states['attack']
+                        ),
+                        self._asyncio_loop
+                    )
+                except Exception:
+                    pass
 
         # Обновляем камеру
         if self.local_player and self.local_player.is_alive:
-            self.camera.position = self.local_player.player_sprite.position
+            # Проверка наличия позиции
+            pos = getattr(self.local_player, 'player_sprite', None)
+            if pos:
+                self.camera.position = pos.position
+            elif hasattr(self.local_player, 'x'):
+                self.camera.position = (self.local_player.x, self.local_player.y)
 
         # Обновляем снаряды
         for proj in self.projectiles:
-            proj.update(delta_time)
+            if hasattr(proj, 'update'):
+                proj.update(delta_time)
 
         # FPS
         if delta_time > 0:
@@ -305,12 +380,15 @@ class MultiplayerGameView(arcade.View):
         if self.local_player and self.local_player.is_alive:
             if self.hp_bar_texture:
                 hp_sprite = arcade.Sprite(self.hp_bar_texture, scale=0.5)
-                hp_sprite.center_x = hp_sprite.width / 2
-                hp_sprite.center_y = self.window.height - hp_sprite.height / 2
+                hp_sprite.center_x = hp_sprite.width / 2 + 10
+                hp_sprite.center_y = self.window.height - hp_sprite.height / 2 - 10
                 hp_sprite.draw()
 
                 # Заполнение
-                ratio = max(0, min(1, self.local_player.hp / self.local_player.max_hp))
+                current_hp = getattr(self.local_player, 'hp', 400)
+                max_hp = getattr(self.local_player, 'max_hp', 400)
+                ratio = max(0, min(1, current_hp / max_hp))
+
                 bar_width = self.hp_bar_texture.width * 0.5 * 0.9
                 bar_height = self.hp_bar_texture.height * 0.5 * 0.5
                 fill_width = bar_width * ratio
@@ -347,7 +425,7 @@ class MultiplayerGameView(arcade.View):
                 self.key_states['attack'] = True
 
         # Пробуем передать в локального игрока тоже (для локальной физики)
-        if self.local_player:
+        if self.local_player and hasattr(self.local_player, 'on_key_press'):
             self.local_player.on_key_press(key, modifiers)
 
     def on_key_release(self, key, modifiers):
@@ -365,7 +443,7 @@ class MultiplayerGameView(arcade.View):
                 self.key_states['left'] = False
                 self.key_states['right'] = False
 
-        if self.local_player:
+        if self.local_player and hasattr(self.local_player, 'on_key_release'):
             self.local_player.on_key_release(key, modifiers)
 
     def on_hide_view(self):
@@ -376,7 +454,10 @@ class MultiplayerGameView(arcade.View):
                 await self.network_client.disconnect()
 
             if self._asyncio_loop:
-                asyncio.run_coroutine_threadsafe(disconnect(), self._asyncio_loop)
+                try:
+                    asyncio.run_coroutine_threadsafe(disconnect(), self._asyncio_loop)
+                except:
+                    pass
 
 
 def run_multiplayer_game(server_url: str = "ws://localhost:8765", player_id: int = 1):
@@ -396,8 +477,6 @@ def run_multiplayer_game(server_url: str = "ws://localhost:8765", player_id: int
 
 
 if __name__ == '__main__':
-    import sys
-
     # Парсим аргументы командной строки
     server = "ws://localhost:8765"
     pid = 1
@@ -408,6 +487,7 @@ if __name__ == '__main__':
         pid = int(sys.argv[2])
 
     print(f"🎮 Запуск мультиплеера...")
+    print(f"   Базовая директория: {BASE_DIR}")
     print(f"   Сервер: {server}")
     print(f"   Игрок: {pid}")
 
