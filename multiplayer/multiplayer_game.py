@@ -119,7 +119,10 @@ class MultiplayerPlayer:
     def draw(self):
         """Отрисовка игрока"""
         if self.is_alive:
-            self.sprite.draw()
+            # Используем SpriteList для отрисовки спрайта
+            sprite_list = arcade.SpriteList()
+            sprite_list.append(self.sprite)
+            sprite_list.draw()
 
             # HP bar над игроком
             if self.hp < self.max_hp:
@@ -224,7 +227,7 @@ class MultiplayerGameView(arcade.View):
         """Запуск сетевого подключения"""
         # Создаём event loop если нет
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
@@ -382,7 +385,11 @@ class MultiplayerGameView(arcade.View):
                 hp_sprite = arcade.Sprite(self.hp_bar_texture, scale=0.5)
                 hp_sprite.center_x = hp_sprite.width / 2 + 10
                 hp_sprite.center_y = self.window.height - hp_sprite.height / 2 - 10
-                hp_sprite.draw()
+
+                # Создаем временный список спрайтов для отрисовки
+                hp_sprite_list = arcade.SpriteList()
+                hp_sprite_list.append(hp_sprite)
+                hp_sprite_list.draw()
 
                 # Заполнение
                 current_hp = getattr(self.local_player, 'hp', 400)
@@ -397,6 +404,27 @@ class MultiplayerGameView(arcade.View):
                     arcade.draw_rectangle_filled(
                         hp_sprite.center_x - bar_width/2 + fill_width/2,
                         hp_sprite.center_y,
+                        fill_width, bar_height,
+                        arcade.color.GREEN
+                    )
+            else:
+                # Если текстура не загружена, рисуем простой HP бар
+                current_hp = getattr(self.local_player, 'hp', 400)
+                max_hp = getattr(self.local_player, 'max_hp', 400)
+                ratio = max(0, min(1, current_hp / max_hp))
+
+                bar_width = 200
+                bar_height = 20
+                x = 10 + bar_width / 2
+                y = self.window.height - 10 - bar_height / 2
+
+                # Фон
+                arcade.draw_rectangle_filled(x, y, bar_width, bar_height, arcade.color.DARK_GRAY)
+                # Заполнение
+                fill_width = bar_width * ratio
+                if fill_width > 0:
+                    arcade.draw_rectangle_filled(
+                        x - bar_width/2 + fill_width/2, y,
                         fill_width, bar_height,
                         arcade.color.GREEN
                     )
@@ -433,14 +461,16 @@ class MultiplayerGameView(arcade.View):
         if self.player_id == 1:
             if key == arcade.key.W:
                 self.key_states['jump'] = False
-            elif key in (arcade.key.A, arcade.key.D):
+            elif key == arcade.key.A:
                 self.key_states['left'] = False
+            elif key == arcade.key.D:
                 self.key_states['right'] = False
         elif self.player_id == 2:
             if key == arcade.key.UP:
                 self.key_states['jump'] = False
-            elif key in (arcade.key.LEFT, arcade.key.RIGHT):
+            elif key == arcade.key.LEFT:
                 self.key_states['left'] = False
+            elif key == arcade.key.RIGHT:
                 self.key_states['right'] = False
 
         if self.local_player and hasattr(self.local_player, 'on_key_release'):
