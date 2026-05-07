@@ -1,4 +1,3 @@
-
 """
 Мультиплеерный сервер для игры на Python/Arcade
 Запускается на VPS, хранит состояние игры и рассылает обновления клиентам
@@ -9,8 +8,7 @@ import json
 import time
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional
-import websockets
-from websockets.server import server
+import websockets  # Исправленный импорт
 
 # Константы игры
 TICK_RATE = 60  # обновлений в секунду
@@ -258,7 +256,8 @@ class GameServer:
 
     async def run(self):
         """Запуск сервера"""
-        async with server(self.handler, self.host, self.port):
+        # ИСПРАВЛЕННАЯ СТРОКА: используем websockets.serve вместо server
+        async with websockets.serve(self.handler, self.host, self.port):
             # Запускаем игровой цикл в фоне
             game_task = asyncio.create_task(self.game_loop())
             await game_task
@@ -273,4 +272,4 @@ if __name__ == '__main__':
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n Сервер остановлен")
+        print("\nСервер остановлен")
