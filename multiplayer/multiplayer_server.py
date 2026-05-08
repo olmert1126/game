@@ -6,38 +6,48 @@
 import asyncio
 import json
 import time
-from dataclasses import dataclass, asdict
-from typing import Dict, List, Optional
-import websockets  # Исправленный импорт
+import logging
+from dataclasses import dataclass, asdict, field
+from typing import Dict, List, Optional, Set
+
+# ✅ Правильный импорт для websockets >= 14.0
+from websockets.asyncio.server import serve, ServerConnection
+from websockets.exceptions import ConnectionClosed
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
+logger = logging.getLogger(__name__)
 
 # Константы игры
 TICK_RATE = 60  # обновлений в секунду
 GRAVITY = 0.5
 PLAYER_SPEED = 5
 JUMP_SPEED = 25
+WORLD_BOUNDS = 2000  # границы мира для удаления снарядов
 
 
 @dataclass
 class PlayerState:
     """Состояние игрока для передачи по сети"""
     player_id: int
-    x: float
-    y: float
-    change_x: float
-    change_y: float
-    hp: int
-    max_hp: int
-    is_alive: bool
-    facing: str
-    is_attacking: bool
+    x: float = 100.0
+    y: float = 100.0
+    change_x: float = 0.0
+    change_y: float = 0.0
+    hp: int = 400
+    max_hp: int = 400
+    is_alive: bool = True
+    facing: str = "right"
+    is_attacking: bool = False
     weapon_type: Optional[str] = None
+    last_attack_tick: int = 0  # для кулдауна атаки
 
-    def to_dict(self):
+    def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data):
-        return cls(**data)
+    def from_dict(cls, data: dict) -> 'PlayerState':
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 
 @dataclass
@@ -48,38 +58,42 @@ class GameState:
     level: int
     timestamp: float
 
-    def to_json(self):
+    def to_json(self) -> str:
         return json.dumps({
             'players': self.players,
             'projectiles': self.projectiles,
             'level': self.level,
             'timestamp': self.timestamp
-        })
+        }, separators=(',', ':'))  # компактный JSON для сети
 
 
 class GameServer:
     """Авторитетный игровой сервер"""
 
-    def __init__(self, host='0.0.0.0', port=8765):
+    def __init__(self, host: str = '0.0.0.0', port: int = 8765):
         self.host = host
         self.port = port
-        self.clients: Dict[int, websockets.WebSocketServerProtocol] = {}
+        self.clients: Dict[int, ServerConnection] = {}
         self.player_states: Dict[int, PlayerState] = {}
         self.projectiles: List[dict] = []
         self.current_level = 1
-        self.last_tick = time.time()
         self.tick_count = 0
+        self.running = True
 
         # Карты для коллизий (упрощённо)
-        self.walls = []  # [(x, y, width, height), ...]
+        self.walls: List[tuple] = []  # [(x, y, width, height), ...]
 
-        print(f"🎮 Сервер запущен на {host}:{port}")
-        print(f"📡 Tick rate: {TICK_RATE} Гц")
+        logger.info(f"🎮 Сервер инициализирован на {host}:{port}")
+        logger.info(f"📡 Tick rate: {TICK_RATE} Гц")
 
-    async def register(self, websocket, player_id: int):
+    async def register(self, websocket: ServerConnection, player_id: int) -> bool:
         """Регистрация игрока"""
+        if player_id in self.clients:
+            logger.warning(f"⚠️ Игрок {player_id} уже подключён")
+            return False
+
         self.clients[player_id] = websocket
-        print(f"✅ Игрок {player_id} подключился (всего: {len(self.clients)})")
+        logger.info(f"✅ Игрок {player_id} подключился (всего: {len(self.clients)})")
 
         # Создаём начальное состояние игрока
         spawn_positions = [(100, 100), (200, 100), (300, 100), (400, 100)]
@@ -98,8 +112,8 @@ class GameServer:
             is_attacking=False
         )
 
-        # Отправляем текущее состояние всем
         await self.broadcast_state()
+        return True
 
     async def unregister(self, player_id: int):
         """Отключение игрока"""
@@ -107,44 +121,46 @@ class GameServer:
             del self.clients[player_id]
         if player_id in self.player_states:
             del self.player_states[player_id]
-        print(f"❌ Игрок {player_id} отключился (осталось: {len(self.clients)})")
+        logger.info(f"❌ Игрок {player_id} отключился (осталось: {len(self.clients)})")
         await self.broadcast_state()
 
     async def handle_input(self, player_id: int, input_data: dict):
         """Обработка ввода от клиента"""
-        if player_id not in self.player_states:
+        state = self.player_states.get(player_id)
+        if not state or not state.is_alive:
             return
 
-        state = self.player_states[player_id]
-
         # Применяем ввод
-        if 'jump' in input_data and input_data['jump'] and state.is_alive:
-            # Проверка возможности прыжка (упрощённо - если на "земле")
-            if state.change_y == 0:
-                state.change_y = JUMP_SPEED
+        if input_data.get('jump') and state.change_y == 0:
+            state.change_y = JUMP_SPEED
 
-        if 'left' in input_data:
-            state.change_x = -PLAYER_SPEED if input_data['left'] else 0
-            if input_data['left']:
-                state.facing = "left"
+        if input_data.get('left'):
+            state.change_x = -PLAYER_SPEED
+            state.facing = "left"
+        elif input_data.get('right'):
+            state.change_x = PLAYER_SPEED
+            state.facing = "right"
+        else:
+            state.change_x = 0
 
-        if 'right' in input_data:
-            state.change_x = PLAYER_SPEED if input_data['right'] else 0
-            if input_data['right']:
-                state.facing = "right"
-
-        if 'attack' in input_data and input_data['attack']:
+        # Атака с кулдауном (минимум 10 тиков между атаками)
+        if input_data.get('attack') and self.tick_count - state.last_attack_tick > 10:
             state.is_attacking = True
+            state.last_attack_tick = self.tick_count
+
             # Создаём снаряд для волшебника (игрок 2)
             if player_id == 2:
-                projectile_x = state.x + (30 if state.facing == "right" else -30)
+                direction = 1 if state.facing == "right" else -1
+                projectile_x = state.x + (30 * direction)
                 self.projectiles.append({
                     'id': f"{player_id}_{self.tick_count}",
                     'x': projectile_x,
                     'y': state.y,
+                    'start_x': projectile_x,  # ✅ Добавлено для отслеживания дистанции
                     'direction': state.facing,
                     'damage': 40,
-                    'owner_id': player_id
+                    'owner_id': player_id,
+                    'created_tick': self.tick_count
                 })
 
     def update_physics(self):
@@ -165,17 +181,24 @@ class GameServer:
                 state.y = 0
                 state.change_y = 0
 
-            # Сброс атаки
+            # Ограничение мира (опционально)
+            state.x = max(0, min(state.x, WORLD_BOUNDS))
+
+            # Сброс атаки после одного тика
             if state.is_attacking:
                 state.is_attacking = False
 
         # Обновление снарядов
         for proj in self.projectiles[:]:
             speed = 50
-            proj['x'] += speed if proj['direction'] == "right" else -speed
+            direction = 1 if proj['direction'] == "right" else -1
+            proj['x'] += speed * direction
 
-            # Удаление снарядов за пределами
-            if abs(proj['x'] - proj.get('start_x', proj['x'])) > 2000:
+            # Удаление снарядов за пределами или старых
+            travel_distance = abs(proj['x'] - proj.get('start_x', proj['x']))
+            age = self.tick_count - proj.get('created_tick', self.tick_count)
+
+            if travel_distance > WORLD_BOUNDS or age > 120:  # 2 секунды жизни
                 self.projectiles.remove(proj)
 
     async def broadcast_state(self):
@@ -185,19 +208,21 @@ class GameServer:
 
         game_state = GameState(
             players={pid: state.to_dict() for pid, state in self.player_states.items()},
-            projectiles=self.projectiles,
+            projectiles=self.projectiles.copy(),
             level=self.current_level,
             timestamp=time.time()
         )
 
         message = game_state.to_json()
+        disconnected: List[int] = []
 
-        # Отправляем всем подключенным
-        disconnected = []
         for player_id, websocket in self.clients.items():
             try:
                 await websocket.send(message)
-            except websockets.exceptions.ConnectionClosed:
+            except ConnectionClosed:
+                disconnected.append(player_id)
+            except Exception as e:
+                logger.error(f"Ошибка отправки игроку {player_id}: {e}")
                 disconnected.append(player_id)
 
         # Обрабатываем отключения
@@ -206,8 +231,10 @@ class GameServer:
 
     async def game_loop(self):
         """Основной игровой цикл"""
-        while True:
-            tick_start = time.time()
+        logger.info("🔄 Запуск игрового цикла")
+
+        while self.running:
+            tick_start = time.perf_counter()
 
             # Обновляем физику
             self.update_physics()
@@ -217,14 +244,20 @@ class GameServer:
             await self.broadcast_state()
 
             # Поддержание tick rate
-            elapsed = time.time() - tick_start
+            elapsed = time.perf_counter() - tick_start
             tick_duration = 1.0 / TICK_RATE
+
             if elapsed < tick_duration:
                 await asyncio.sleep(tick_duration - elapsed)
+            else:
+                # Предупреждение если тик занимает слишком много времени
+                if elapsed > tick_duration * 2:
+                    logger.warning(f"⚠️ Тик {self.tick_count} занял {elapsed*1000:.1f}мс (ожидалось {tick_duration*1000:.1f}мс)")
 
-    async def handler(self, websocket, path):
-        """Обработчик подключений"""
-        player_id = None
+    async def handler(self, websocket: ServerConnection):
+        """✅ Правильная сигнатура обработчика для websockets >= 10.0"""
+        player_id: Optional[int] = None
+
         try:
             # Первое сообщение - регистрация с ID
             init_msg = await websocket.recv()
@@ -232,35 +265,66 @@ class GameServer:
             player_id = data.get('player_id')
 
             if not player_id:
-                player_id = len(self.clients) + 1
+                # Авто-назначение ID если не указан
+                existing_ids = set(self.clients.keys())
+                player_id = 1
+                while player_id in existing_ids:
+                    player_id += 1
 
-            await self.register(websocket, player_id)
+            if not await self.register(websocket, player_id):
+                await websocket.close(4000, "Player ID already taken")
+                return
 
             # Обработка входящих сообщений
             async for message in websocket:
                 try:
                     data = json.loads(message)
-                    if 'type' in data:
-                        if data['type'] == 'input':
-                            await self.handle_input(player_id, data.get('input', {}))
-                        elif data['type'] == 'disconnect':
-                            break
-                except json.JSONDecodeError:
-                    pass
+                    msg_type = data.get('type')
 
-        except websockets.exceptions.ConnectionClosed:
-            pass
+                    if msg_type == 'input':
+                        await self.handle_input(player_id, data.get('input', {}))
+                    elif msg_type == 'disconnect':
+                        break
+                    elif msg_type == 'ping':
+                        # Ответ на пинг для проверки соединения
+                        await websocket.send(json.dumps({'type': 'pong', 'timestamp': time.time()}))
+
+                except json.JSONDecodeError as e:
+                    logger.warning(f"⚠️ Неверный JSON от игрока {player_id}: {e}")
+                except Exception as e:
+                    logger.error(f"❌ Ошибка обработки сообщения от {player_id}: {e}")
+
+        except ConnectionClosed as e:
+            logger.info(f"🔌 Соединение закрыто для игрока {player_id}: {e.code} {e.reason}")
+        except Exception as e:
+            logger.error(f"❌ Критическая ошибка в обработчике: {e}", exc_info=True)
         finally:
             if player_id:
                 await self.unregister(player_id)
 
     async def run(self):
         """Запуск сервера"""
-        # ИСПРАВЛЕННАЯ СТРОКА: используем websockets.serve вместо server
-        async with websockets.serve(self.handler, self.host, self.port):
-            # Запускаем игровой цикл в фоне
-            game_task = asyncio.create_task(self.game_loop())
-            await game_task
+        logger.info(f"🚀 Запуск сервера на {self.host}:{self.port}")
+
+        try:
+            async with serve(self.handler, self.host, self.port) as server:
+                logger.info("✅ Сервер WebSocket запущен")
+                # Запускаем игровой цикл параллельно
+                game_task = asyncio.create_task(self.game_loop())
+
+                # Ждём завершения сервера (при получении сигнала)
+                await server.wait_closed()
+                self.running = False
+                await game_task
+
+        except OSError as e:
+            logger.error(f"❌ Не удалось запустить сервер: {e}")
+            raise
+        except KeyboardInterrupt:
+            logger.info("🛑 Получен сигнал остановки")
+        finally:
+            self.running = False
+            logger.info("🔚 Сервер остановлен")
 
 
 async def main():
@@ -272,4 +336,6 @@ if __name__ == '__main__':
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\nСервер остановлен")
+        print("\n👋 Сервер остановлен пользователем")
+    except Exception as e:
+        logger.error(f"💥 Критическая ошибка: {e}", exc_info=True)
